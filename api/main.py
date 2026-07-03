@@ -1,4 +1,5 @@
 import psycopg2
+from psycopg2.pool import ThreadedConnectionPool
 from uuid import uuid4
 import logging
 from contextlib import asynccontextmanager
@@ -31,57 +32,64 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Initialize DB connection on startup
-    logger.info("Initializing database connection...")
+    logger.info("Initializing database connection pool...")
     try:
-        conn = psycopg2.connect(settings.database_url)
-        # Ensure schema vector extension is loaded
-        with conn.cursor() as cur:
-            cur.execute("CREATE EXTENSION IF NOT EXISTS vector;")
-            conn.commit()
+        db_pool = ThreadedConnectionPool(
+            minconn=1,
+            maxconn=20,
+            dsn=settings.database_url
+        )
+        # Test connection & ensure vector extension is loaded
+        conn = db_pool.getconn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("CREATE EXTENSION IF NOT EXISTS vector;")
+                conn.commit()
+            # Warm up BM25 Cache
+            _ = BM25Retriever(conn)
+        finally:
+            db_pool.putconn(conn)
     except Exception as e:
         logger.error(f"Failed to connect to PostgreSQL: {e}")
         raise e
         
-    # Store instances in app.state
-    app.state.db_conn = conn
-    
-    vector_store = VectorStore(conn)
-    bm25_retriever = BM25Retriever(conn)
-    hybrid_retriever = HybridRetriever(vector_store, bm25_retriever, settings.hybrid_alpha)
-    
-    app.state.vector_store = vector_store
-    app.state.bm25_retriever = bm25_retriever
-    app.state.hybrid_retriever = hybrid_retriever
+    app.state.db_pool = db_pool
     
     app.state.classifier = IntentClassifier()
     app.state.embedder = Embedder()
     app.state.prompt_builder = PromptBuilder()
     app.state.generator = ResponseGenerator()
     
-    faithfulness_evaluator = FaithfulnessEvaluator()
-    relevance_evaluator = RelevanceEvaluator()
-    app.state.evaluator = PipelineEvaluator(faithfulness_evaluator, relevance_evaluator, conn)
-    app.state.feedback_store = FeedbackStore(conn)
+    app.state.faithfulness_evaluator = FaithfulnessEvaluator()
+    app.state.relevance_evaluator = RelevanceEvaluator()
     
     logger.info("IntelliSupport platform successfully initialized.")
     yield
     
-    # Close connection on shutdown
-    logger.info("Closing database connection...")
-    conn.close()
+    logger.info("Closing database connection pool...")
+    db_pool.closeall()
 
 app = FastAPI(title="IntelliSupport", version="1.0.0", lifespan=lifespan)
 
+def get_db():
+    conn = app.state.db_pool.getconn()
+    try:
+        yield conn
+    finally:
+        app.state.db_pool.putconn(conn)
+
 
 @app.post("/query", response_model=QueryResponse)
-def execute_query(request: QueryRequest):
-    conn = app.state.db_conn
+def execute_query(request: QueryRequest, conn=Depends(get_db)):
     classifier = app.state.classifier
     embedder = app.state.embedder
-    hybrid_retriever = app.state.hybrid_retriever
     prompt_builder = app.state.prompt_builder
     generator = app.state.generator
+    
+    # Request-scoped database-dependent retrievers
+    vector_store = VectorStore(conn)
+    bm25_retriever = BM25Retriever(conn)
+    hybrid_retriever = HybridRetriever(vector_store, bm25_retriever, settings.hybrid_alpha)
     
     query = request.query
     top_k = request.top_k
@@ -95,9 +103,7 @@ def execute_query(request: QueryRequest):
         emb = embedder.embed_text(query)
         
         # 3. Retrieve chunks
-        # Force a refresh of the BM25 index on retrievals to catch newly seeded items.
-        # This keeps the retrieve endpoint robust in dynamic tests.
-        app.state.bm25_retriever.rebuild_index(conn)
+        bm25_retriever.rebuild_index(conn)
         
         retrieved = hybrid_retriever.retrieve_with_reranking(query, emb, top_k=top_k)
         retrieved_chunk_ids = [chunk.chunk_id for chunk in retrieved]
@@ -143,14 +149,20 @@ def execute_query(request: QueryRequest):
             relevance_score=None
         )
     except Exception as e:
-        conn.rollback()
+        try:
+            conn.rollback()
+        except Exception:
+            pass
         logger.error(f"Error executing query: {e}")
         raise HTTPException(status_code=500, detail=f"Query execution failed: {str(e)}")
 
 @app.post("/evaluate/{response_id}", response_model=EvaluateResponse)
-def evaluate_response_id(response_id: str):
-    conn = app.state.db_conn
-    evaluator = app.state.evaluator
+def evaluate_response_id(response_id: str, conn=Depends(get_db)):
+    evaluator = PipelineEvaluator(
+        app.state.faithfulness_evaluator,
+        app.state.relevance_evaluator,
+        conn
+    )
     
     try:
         # Load query_id associated with response_id
@@ -182,8 +194,8 @@ def evaluate_response_id(response_id: str):
         raise HTTPException(status_code=500, detail=f"Evaluation failed: {str(e)}")
 
 @app.post("/feedback", response_model=FeedbackResponse)
-def submit_feedback(request: FeedbackRequest):
-    feedback_store = app.state.feedback_store
+def submit_feedback(request: FeedbackRequest, conn=Depends(get_db)):
+    feedback_store = FeedbackStore(conn)
     try:
         feedback_id = feedback_store.store_feedback(
             response_id=request.response_id,
@@ -201,8 +213,8 @@ def submit_feedback(request: FeedbackRequest):
         raise HTTPException(status_code=500, detail=f"Feedback storage failed: {str(e)}")
 
 @app.get("/feedback/summary/{response_id}", response_model=FeedbackSummary)
-def get_feedback_summary(response_id: str):
-    feedback_store = app.state.feedback_store
+def get_feedback_summary(response_id: str, conn=Depends(get_db)):
+    feedback_store = FeedbackStore(conn)
     try:
         summary = feedback_store.get_feedback_summary(response_id)
         return summary
@@ -211,8 +223,7 @@ def get_feedback_summary(response_id: str):
         raise HTTPException(status_code=500, detail=f"Feedback summary query failed: {str(e)}")
 
 @app.get("/health", response_model=HealthResponse)
-def check_health():
-    conn = app.state.db_conn
+def check_health(conn=Depends(get_db)):
     try:
         with conn.cursor() as cur:
             cur.execute("SELECT COUNT(*) FROM intellisupport.chunks;")
@@ -230,3 +241,4 @@ def check_health():
             db_connected=False,
             chunks_indexed=0
         )
+

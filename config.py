@@ -17,3 +17,14 @@ class Settings(BaseSettings):
         extra = "ignore"
 
 settings = Settings()
+
+def get_openai_client():
+    from openai import OpenAI
+    if settings.mock_openai:
+        return OpenAI(api_key="mock")
+    key = settings.openai_api_key
+    if not key or "your_openai_api_key_here" in key or "placeholder" in key:
+        return OpenAI()
+    return OpenAI(api_key=key)
+
+

@@ -2,7 +2,7 @@ import json
 import logging
 from pydantic import BaseModel
 from openai import OpenAI
-from config import settings
+from config import settings, get_openai_client
 from retrieval.vector_store import RetrievedChunk
 
 logger = logging.getLogger(__name__)
@@ -17,7 +17,8 @@ class FaithfulnessResult(BaseModel):
 class FaithfulnessEvaluator:
     def __init__(self, model: str = None):
         self.model = model or settings.generation_model
-        self.client = OpenAI(api_key=settings.openai_api_key)
+        self.client = get_openai_client()
+
 
     def evaluate(self, response_text: str, retrieved_chunks: list[RetrievedChunk]) -> FaithfulnessResult:
         if settings.mock_openai:

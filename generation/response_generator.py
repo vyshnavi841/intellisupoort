@@ -1,7 +1,7 @@
 import logging
 from pydantic import BaseModel
 from openai import OpenAI
-from config import settings
+from config import settings, get_openai_client
 
 logger = logging.getLogger(__name__)
 
@@ -17,7 +17,8 @@ class ResponseGenerator:
         self.model = model or settings.generation_model
         self.max_tokens = max_tokens
         self.temperature = temperature
-        self.client = OpenAI(api_key=settings.openai_api_key)
+        self.client = get_openai_client()
+
 
     def generate(self, messages: list[dict]) -> GeneratedResponse:
         if settings.mock_openai:

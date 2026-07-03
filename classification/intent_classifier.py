@@ -3,7 +3,7 @@ import logging
 from typing import List
 from pydantic import BaseModel
 from openai import OpenAI
-from config import settings
+from config import settings, get_openai_client
 
 logger = logging.getLogger(__name__)
 
@@ -24,7 +24,8 @@ class IntentResult(BaseModel):
 class IntentClassifier:
     def __init__(self, model: str = None):
         self.model = model or settings.generation_model
-        self.client = OpenAI(api_key=settings.openai_api_key)
+        self.client = get_openai_client()
+
 
     def classify(self, query: str) -> IntentResult:
         if settings.mock_openai:

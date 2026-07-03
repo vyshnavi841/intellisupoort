@@ -3,7 +3,7 @@ import logging
 import json
 from typing import List
 from openai import OpenAI
-from config import settings
+from config import settings, get_openai_client
 from ingestion.chunker import Chunk
 
 logger = logging.getLogger(__name__)
@@ -16,7 +16,8 @@ class Embedder:
     def __init__(self, model: str = None, batch_size: int = 100):
         self.model = model or settings.embedding_model
         self.batch_size = batch_size
-        self.client = OpenAI(api_key=settings.openai_api_key)
+        self.client = get_openai_client()
+
 
     def _mock_embedding(self, text: str) -> list[float]:
         import hashlib

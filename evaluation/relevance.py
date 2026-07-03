@@ -3,7 +3,7 @@ import logging
 from typing import List, Tuple
 from pydantic import BaseModel
 from openai import OpenAI
-from config import settings
+from config import settings, get_openai_client
 from retrieval.vector_store import RetrievedChunk
 
 logger = logging.getLogger(__name__)
@@ -21,7 +21,8 @@ class RelevanceResult(BaseModel):
 class RelevanceEvaluator:
     def __init__(self, model: str = None):
         self.model = model or settings.generation_model
-        self.client = OpenAI(api_key=settings.openai_api_key)
+        self.client = get_openai_client()
+
 
     def evaluate(self, query: str, retrieved_chunks: list[RetrievedChunk]) -> RelevanceResult:
         if settings.mock_openai:
